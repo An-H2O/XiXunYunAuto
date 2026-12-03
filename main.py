@@ -163,42 +163,39 @@ def main() -> int:
         )
         apply_sign_payload_snapshot(sign_payload, snapshot)
         wait_before_sign(config, logger)
+        # ==========【新增：40510会话失效重登录逻辑开始】==========
+        MAX_SIGN_RELOGIN_TIMES = 1
+        relogin_try = 0
+        sign_submit_result = None
 
-# ==========【新增：40510会话失效重登录逻辑开始】==========
-MAX_SIGN_RELOGIN_TIMES = 1
-relogin_try = 0
-sign_submit_result = None
+        while relogin_try <= MAX_SIGN_RELOGIN_TIMES:
+            sign_submit_result = submit_sign(
+                api_client=api_client,
+                retry_manager=retry_manager,
+                logger=logger,
+                snapshot=snapshot,
+                token=snapshot.token,
+                sign_payload=sign_payload,
+            )
+            apply_sign_submit_snapshot(sign_submit_result, snapshot)
 
-while relogin_try <= MAX_SIGN_RELOGIN_TIMES:
-    sign_submit_result = submit_sign(
-        api_client=api_client,
-        retry_manager=retry_manager,
-        logger=logger,
-        snapshot=snapshot,
-        token=snapshot.token,
-        sign_payload=sign_payload,
-    )
-    apply_sign_submit_snapshot(sign_submit_result, snapshot)
-
-    # 捕获40510会话已失效，执行重新登录刷新token
-    if sign_submit_result.code == 40510:
-        relogin_try += 1
-        if relogin_try > MAX_SIGN_RELOGIN_TIMES:
-            logger.error("发起签到", f"40510会话失效，已经重登录{MAX_SIGN_RELOGIN_TIMES}次仍然失败，放弃")
+            # 捕获40510会话已失效，执行重新登录刷新token
+            if sign_submit_result.code == 40510:
+                relogin_try += 1
+                if relogin_try > MAX_SIGN_RELOGIN_TIMES:
+                    logger.error("发起签到", f"40510会话失效，已经重登录{MAX_SIGN_RELOGIN_TIMES}次仍然失败，放弃")
+                    break
+                logger.warning("发起签到", "检测到业务码40510会话失效，即将重新登录刷新token！")
+                # 重新执行登录，刷新snapshot中的token
+                login_result = login_account(
+                    config, school_id, api_client, retry_manager, logger, snapshot
+                )
+                apply_login_snapshot(login_result, snapshot)
+                logger.info("重新登录", f"重登录完成，获取新token，继续尝试签到，第{relogin_try}次重试")
+                continue
+            # 不是40510就跳出循环
             break
-        logger.warning("发起签到", "检测到业务码40510会话失效，即将重新登录刷新token！")
-        # 重新执行登录，刷新snapshot中的token
-        login_result = login_account(
-            config, school_id, api_client, retry_manager, logger, snapshot
-        )
-        apply_login_snapshot(login_result, snapshot)
-        logger.info("重新登录", f"重登录完成，获取新token，继续尝试签到，第{relogin_try}次重试")
-        continue
-    # 不是40510就跳出循环
-    break
-# ==========【新增：40510会话失效重登录逻辑结束】==========
-
-
+        # ==========【新增：40510会话失效重登录逻辑结束】==========
         # 发起签到接口只有成功和重复签到两种业务码会继续进入验证阶段，其他情况直接按失败处理。
         if sign_submit_result.code not in {20000, 64032}:
             snapshot.final_status = "failure"
@@ -1106,13 +1103,13 @@ def submit_sign(
 
     def should_retry(result: ApiCallResult) -> tuple[bool, str]:
     # 40510会话失效，禁止在签到接口内部反复重试，抛给外层while循环做重登录
-    if result.code == 40510:
-        return False, "会话失效，停止签到内部重试，交由外层重登录处理"
-    if result.error_text or result.http_status is None:
+        if result.code == 40510:
+            return False, "会话失效，停止签到内部重试，交由外层重登录处理"
+        if result.error_text or result.http_status is None:
+            return True, format_business_error(result)
+        if result.code in {20000, 64032}:
+            return False, ""
         return True, format_business_error(result)
-    if result.code in {20000, 64032}:
-        return False, ""
-    return True, format_business_error(result)
 
 
     result = retry_manager.execute("发起签到", action, should_retry)
